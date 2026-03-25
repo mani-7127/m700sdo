@@ -1,0 +1,580 @@
+================================================================================
+          EtherCAT Motor Control System — Full Project Explanation
+================================================================================
+
+WHAT THIS PROJECT IS
+====================
+A real-time industrial CNC motor controller running on a Raspberry Pi, built in
+Go. It controls Panasonic A6 Minas servo motors over the EtherCAT fieldbus
+protocol. Think of it as a small, embedded G-code machine controller — like the
+brain of a CNC or rotary indexer — that accepts programs via web UI, REST API,
+serial (RS-232), GPIO pins, or Modbus.
+
+
+HIGH-LEVEL ARCHITECTURE
+========================
+
+    +---------------------------------------------------------------+
+    |                        INPUT SOURCES                          |
+    |  Web UI (Socket.io:9090) | REST API (HTTP:5000) | RS-232      |
+    |  GPIO Pins               | Modbus                             |
+    +---------------------------+-----------------------------------+
+                                |
+                     +----------v----------+
+                     |  COMMAND EXECUTOR   |  (G/M code engine)
+                     |  executors/         |
+                     +----------+----------+
+                                |  DriverActionChannel
+                     +----------v----------+
+                     |  MOTOR DRIVER       |  (EtherCAT hardware)
+                     |  motordriver/       |
+                     +----------+----------+
+                                |  SDO writes over EtherCAT
+                     +----------v----------+
+                     |  PHYSICAL MOTOR     |  (A6 Minas servo)
+                     +---------------------+
+
+
+================================================================================
+                        PACKAGE-BY-PACKAGE BREAKDOWN
+================================================================================
+
+--------------------------------------------------------------------------------
+main.go — Application Entry Point
+--------------------------------------------------------------------------------
+The starting point. It:
+  - Parses CLI flags (-v version, -s check update, -u update, -c config)
+  - Initializes the logger
+  - Loads persisted RS-232 state from disk
+  - Calls InitMaster() to bring up EtherCAT hardware
+  - Starts all services in goroutines: REST API, WebUI, Socket.io, RS-232
+    listener, GPIO handler, Modbus handler
+  - Handles SIGTERM/interrupt for graceful shutdown
+
+
+--------------------------------------------------------------------------------
+datatypes/ — Core Data Structures
+--------------------------------------------------------------------------------
+The shared data model used across all packages.
+
+command.go:
+  - Command struct — represents one parsed G/M code line (e.g., G01 F20),
+    with its function name, drive ID, and sub-parameters
+  - GetCommand() — matches a code string against loaded config, supports
+    wildcards (A** matches A90)
+  - Execution / YamlConfig — containers loaded from YAML config that map
+    commands to handler functions
+
+exec_context.go:
+  - ExecutionContext — the stateful "register" that lives across all commands
+    during a program run
+    * Tracks: current line, loop count, run mode (ABS/REL), active work
+      offset (G53-G58), RPM, emergency/stop flags, RS-232 mode, trial mode
+    * WaitExecuteNextCommand() — blocks until UI sends a "next block" signal
+      (single-block mode)
+    * ExtractNumeric() / ExtractString() — parse values out of command strings
+
+execution_result.go:
+  - ExecutionResult — return value from a plugin handler: what command to
+    execute and whether to execute it
+
+
+--------------------------------------------------------------------------------
+channels/ — Inter-Goroutine Communication
+--------------------------------------------------------------------------------
+Pure Go channels used as message buses between components.
+
+  File                          | Channel                       | Purpose
+  ------------------------------|-------------------------------|------------------
+  motor_driver.go               | DriverActionChannel           | Commands TO motor
+  broadcast_driver_status.go    | BroadCastDriveStatusChannel   | Status FROM motor
+  broadcast_status_ui.go        | BroadCastUIChannel            | Data for UI
+  command_exec_input.go         | CommandExecInputChannel       | User input during
+                                |                               | execution
+
+The DriverAction struct carries an ActionType enum (RESET, JOG, STOP_JOG,
+MOVE_TO_POSITION, EMERGENCY, etc.), the target drive name, a value, and
+direction.
+
+
+--------------------------------------------------------------------------------
+executors/ — G/M Code Execution Engine
+--------------------------------------------------------------------------------
+The core interpreter loop.
+
+plugin_loader.go:
+  - Dynamically loads compiled .so plugin files from /commands directory
+  - Each plugin exports a Command symbol implementing the Handler interface
+
+command_executor.go (most critical file):
+  - Initialize() — loads YAML config, initializes execution context, starts
+    input channel listener
+  - RunCodeFile(path) — main entry: validates license, sets drive settings,
+    calls executeCommands()
+  - executeCommands() — the recursive main loop:
+    * Saves current line number to /mnt/app/jamun/settings/last_line.txt
+      (for resumption after power loss)
+    * RS-232 mode: if RS-232 is enabled, after each iteration it calls
+      waitForProgramFileUpdate() — blocks until program file is modified by a
+      serial command, then reloads and continues
+    * Handles trial mode (dry-run), single-block pausing, stop/emergency flags
+  - executeCommand() — looks up handler for current command, calls Handle()
+  - ResumeExecution() — picks up from last saved line number
+
+program_reader.go:
+  - createCommands() — reads a .gm file line by line, strips comments
+    (#, /, ;), returns []Command
+
+
+--------------------------------------------------------------------------------
+settings/ — Persistent Configuration
+--------------------------------------------------------------------------------
+
+env_config.go:
+  - Loads /configs/envconfig.yaml once (singleton)
+  - Holds: mode (debug/release), log level, UI version, hotspot-on-startup,
+    tunnel password, device/folder IDs
+
+driver_settings.go:
+  - DriverSettings struct — per-motor config: jog speed, work offsets
+    (G54-G58), soft limits (POT/NOT), ECS timeout, clamp/declamp enable,
+    pitch error correction table, binary position/feed mappings
+  - LoadDriverSettings() — reads /settings/settings.json
+
+rs232.go (RS-232 persistence layer):
+  - LoadRS232Data() — reads /mnt/app/jamun/settings/rs232.json,
+    returns "0" or "1"
+  - SaveRS232Data() — writes atomically (write to .tmp, then rename) so the
+    file is never corrupt on power loss
+
+
+--------------------------------------------------------------------------------
+motordriver/ — EtherCAT Hardware Interface
+--------------------------------------------------------------------------------
+Everything that talks to the physical motor.
+
+init_master.go:
+  - InitMaster() — parses device config, calls RequestMaster() (EtherCAT
+    kernel module), configures each drive (direction, power), starts all
+    polling goroutines
+
+IMotorDriver.go (Interface):
+  Interface that all motor implementations must satisfy:
+    * hasTargetReached(), potNotEnabled(), readDeclampSignal()
+    * readClampSignal(), receivedECS(), sendFinishSignal(), pollIOStat()
+
+a6_minas_motor_driver.go:
+  - Panasonic A6 Minas specific implementation of the interface
+  - Checks specific bit positions in status register (bit 10/12 for target
+    reached, bit 6/7 for clamp/declamp)
+
+driver_action_listener.go:
+  - Listens on DriverActionChannel and routes each ActionType to the right
+    function (ManualJog, StopJog, MoveToPosition, ZeroRef, Emergency, etc.)
+
+drive_rotation.go:
+  - ManualJog() — checks soft limits → powers on → waits for declamp →
+    sets RPM via SDO
+  - StopJog() — stops motor, applies brake
+  - Direction control: reverseDir() / nonReverseDir()
+
+move_to_degree.go:
+  - Targeted position moves, handles absolute vs relative math,
+    shortest-path option
+
+zero_reference.go:
+  - Homing sequence — finds the reference/home position
+
+drive_power.go:
+  - PowerOn() / PowerOff() / fast variants — motor power state control
+
+clamp_declamp.go:
+  - Mechanical brake control, waits for hardware signal confirmation
+    with timeout
+
+ether_cat_gateway.go:
+  - Low-level EtherCAT SDO protocol:
+    * SDODownload() — write a value to a motor register
+    * SDOUpload() — read a value from a motor register
+
+poll_drive_position.go, poll_driver_alarm.go, poll_iostat.go:
+  - Background goroutines that continuously poll the motor and push updates
+    to BroadCastDriveStatusChannel
+
+driver_status_keeper.go:
+  - Listens on BroadCastDriveStatusChannel and forwards to BroadCastUIChannel
+    for Socket.io
+
+ecs.go:
+  - End Check Signal handling — waits for motor to signal move completion
+
+
+--------------------------------------------------------------------------------
+commands/ — G/M Code Plugin Handlers
+--------------------------------------------------------------------------------
+Each subdirectory is a compiled .so plugin. All implement:
+
+    type Handler interface {
+        Handle(cmd Command, execContext *ExecutionContext) []ExecutionResult
+        CommandName() string
+    }
+
+  Plugin          | Code      | What it does
+  ----------------|-----------|------------------------------------------------
+  g0              | G0        | Set rapid feed rate (20 RPM)
+  g01             | G01       | Linear interpolation mode at specified feed
+  g90             | G90       | Absolute positioning mode
+  g91             | G91       | Incremental/relative positioning mode
+  g17             | G17       | Equal segment division macro
+  g68             | G68       | Enable shortest-path rotation
+  g69             | G69       | Disable shortest-path
+  moveRotary      | A** / B** | Move axis A or B to degree (applies offset,
+                  |           | checks limits)
+  delay           | D**       | Pause execution for N milliseconds
+  rpm             | F**       | Set rotation speed
+  loopStart       | R**       | Begin a loop, N iterations
+  loopEnd         | G10       | End loop marker
+  divide360       | P**       | Divide 360 degrees into N equal segments
+  workoffset      | G53-G58   | Set active work coordinate offset
+  m30             | M30       | End program
+  m99             | M99       | Restart program from beginning
+  invalidCommand  | (any)     | Default handler for unrecognized codes
+
+
+--------------------------------------------------------------------------------
+restapi/ — HTTP REST API (Port 5000)
+--------------------------------------------------------------------------------
+
+restapi.go — Sets up all routes using Gin framework:
+
+  Endpoint                | Method     | Purpose
+  ------------------------|------------|------------------------------------
+  /programs               | GET        | List program files
+  /getContents            | GET        | Read file content
+  /createFile             | POST       | Save/validate program
+  /deleteFile             | DELETE     | Remove program
+  /renameFile             | PUT        | Rename program
+  /dac_params             | GET/POST   | Read/write driver settings
+  /hotspot/start          | POST       | Start Wi-Fi hotspot
+  /hotspot/stop           | POST       | Stop Wi-Fi hotspot
+  /remote/start/http      | POST       | Start ngrok tunnel
+  /remote/stop            | POST       | Stop ngrok tunnel
+  /rs232                  | GET/POST   | Get/set RS-232 enabled state
+
+rs232.go:
+  - GET returns { "status": "success", "enabled": 0 }
+  - POST accepts flexible payload (enabled, Enabled, data, Data keys;
+    booleans, floats, or strings like "1", "true", "on")
+  - Persists via settings.SaveRS232Data()
+
+save_program.go:
+  - Validates program syntax via CompileProgram() trial run before saving
+
+
+--------------------------------------------------------------------------------
+serialtest/ — RS-232 Serial Interface
+--------------------------------------------------------------------------------
+The bridge between a legacy serial controller and the Go execution engine.
+
+serialmain.go (most complex RS-232 file):
+
+  StartSerialListener():
+    - Opens /dev/ttyUSB0 at 9600 baud
+    - Strips ISO handshake bytes (0x12) and parity bits (& 0x7F)
+    - Splits on CR/LF/0x14
+
+  parseBatchCommands() — handles 4 input formats:
+    1. Concatenated:  "G01F20G91A90"      → split by recognizing boundaries
+    2. Space-batch:   "G01 F20 G91 A90;"  → split on spaces
+    3. Comma-batch:   "g01f20,g91,a90"    → split on commas
+    4. Semi-batch:    "G01 F20;G91;A90;"  → split on semicolons
+
+  normalizeControllerToken():
+    - Converts raw token to FILES line format
+    - "45"  → "A45;"
+    - "GO1" → "G01;"   (letter O corrected to digit 0)
+    - Inserts spaces before parameter letters
+
+  updateFILESFromRS232() — core of RS-232 integration:
+    - Axis commands (A/B/X/Y/Z/D): find line starting with that letter,
+      replace the whole line
+    - G/M commands: exact token match and replace
+    - Modal pairs: G90 and G91 replace each other (mutually exclusive modes)
+    - Not found: insert BEFORE M99/M30, never after
+    - Uses atomic write (temp file + rename)
+
+  executeFilesProgramOnce():
+    - Stops any running program
+    - Waits 2 seconds
+    - Calls executors.RunCodeFile()
+    - Re-executes if file was updated again during execution
+
+
+RS-232 Execution Flow:
+    Serial input arrives
+        → parse & normalize tokens
+        → update FILES atomically
+        → if idle:  execute FILES immediately
+        → if busy:  set flag, defer re-execution after current run
+
+
+--------------------------------------------------------------------------------
+clientcommunication/ — Socket.io Real-time UI (Port 9090)
+--------------------------------------------------------------------------------
+
+socketserver.go:
+  - Starts Socket.io server, manages connected client list
+  - On connection: sends "No Alarms" and current RS-232 state
+
+  Event handlers:
+
+  Event               | Action
+  --------------------|--------------------------------------------------
+  jog_mode            | Send JOG/STOP_JOG to DriverActionChannel
+  reset               | Send RESET to motor
+  goToZero            | Send ZERO_REF to motor
+  execute             | Call executors.RunCodeFile()
+  emergency           | Send EMERGENCY to motor
+  pause / resume      | Pause/resume execution
+  single_block /      | Toggle execution mode
+    continuous        |
+  enable_step_mode /  | Incremental step control
+    step_mode         |
+  change_settings     | Update driver settings JSON
+  rs232_toggle        | Enable/disable RS-232 mode
+
+  uiBroadcastMessageListener():
+    - Reads from BroadCastUIChannel
+    - Emits to all connected clients (position, alarms, line numbers,
+      program complete events)
+
+
+--------------------------------------------------------------------------------
+logger/ — Logging
+--------------------------------------------------------------------------------
+  - Uses logrus with a rolling file hook
+  - Debug mode: console output with function name + line number
+  - Release mode: writes to /log/log.log with 5-day rotation
+  - Helper functions: Info(), Error(), Warn(), Debug(), Trace(), Fatal()
+
+
+--------------------------------------------------------------------------------
+webserver/ — Static Web UI (Port 8000)
+--------------------------------------------------------------------------------
+  - Serves either /www_v2 or /www depending on UIVer config
+  - Plain Go HTTP file server — no logic, just serves HTML/CSS/JS frontend
+
+
+--------------------------------------------------------------------------------
+configparser/ — YAML Config Loaders
+--------------------------------------------------------------------------------
+
+  File                                  | Loads                          | Purpose
+  --------------------------------------|--------------------------------|-------------------
+  command_config_parser.go              | /configs/execution.yml         | G/M → plugin map
+  device_config_parser.go               | /configs/device-configuration  | Motor hardware
+  ethercat_device_addressing_parser.go  | /configs/a6minas.yml           | SDO operations
+
+
+--------------------------------------------------------------------------------
+ethercatdevicedatatypes/ — EtherCAT Data Models
+--------------------------------------------------------------------------------
+  - Device struct — vendor ID, product code, RPM constant, gear ratio,
+    poll interval, soft limits
+  - Operation struct — named set of SDO write steps
+    (e.g., "poweron" = steps to energize the motor)
+  - Step struct — single SDO write: index, subindex, value, data size
+
+
+--------------------------------------------------------------------------------
+helper/ — Utility Functions
+--------------------------------------------------------------------------------
+
+  File                      | Purpose
+  --------------------------|------------------------------------------------
+  code_path.go              | Returns /gm_codes directory path
+  file_management.go        | Atomic file copy with fsync
+  crypto.go                 | AES license encryption/decryption
+  binary_helper.go          | Integer → binary string for bit manipulation
+  float_helper.go           | Absolute/relative position math
+  serial_number_finder.go   | Reads CPU serial from /proc/cpuinfo for license
+  position_finder.go        | Motor position calculation
+  line_managment.go         | Command line parsing utilities
+
+
+--------------------------------------------------------------------------------
+licensechecker/ — License Validation
+--------------------------------------------------------------------------------
+  - Reads /license.lic; if missing, fetches from an Azure service
+  - Validates device serial number matches license
+  - Spawns background goroutine to periodically re-validate
+  - Uses AES encryption with hardcoded key from constants/
+
+
+--------------------------------------------------------------------------------
+hotspot/ and tunnel/ — Network Access
+--------------------------------------------------------------------------------
+  - hotspot/ — runs /scripts/hotspot.sh to bring up/down a Wi-Fi access point
+  - tunnel/ — spawns ngrok process to create a reverse HTTP tunnel for remote
+    access; waits up to 60 seconds for the tunnel URL
+
+
+--------------------------------------------------------------------------------
+systemupdate/ — OTA Update
+--------------------------------------------------------------------------------
+  - Downloads and applies system updates from a release server
+  - Triggered by -s (check) or -u (update) CLI flags
+
+
+--------------------------------------------------------------------------------
+constants/constants.go — Global Constants
+--------------------------------------------------------------------------------
+  - SystemVersion: "1.0.40.3"
+  - ProjectCode: "UCAM"
+  - Azure service URLs for license and release
+  - NgrokAuthToken
+  - AES encryption key for licensing
+
+
+--------------------------------------------------------------------------------
+Configuration Files (configs/)
+--------------------------------------------------------------------------------
+
+  File                        | Purpose
+  ----------------------------|----------------------------------------------
+  execution.yml               | Maps every G/M/custom code to a plugin
+                              | function + metadata
+  device-configuration.yml    | Motor hardware specs (vendor ID, product code,
+                              | RPM, gear ratio, thresholds)
+  a6minas.yml                 | EtherCAT SDO operation sequences (poweron,
+                              | poweroff, jog, stop, reverse, etc.)
+  envconfig.yaml              | App-level config (mode, log level, UI version,
+                              | hotspot, tunnel)
+
+
+================================================================================
+                            KEY DATA FLOW SUMMARY
+================================================================================
+
+PROGRAM EXECUTION FLOW
+-----------------------
+  UI sends "execute" event
+  → Socket.io handler calls executors.RunCodeFile()
+  → program_reader.go parses file into []Command
+  → Trial mode dry-run validates all commands
+  → executeCommands() loops through each Command
+  → Plugin Handler.Handle() runs
+  → Plugin sends DriverAction to DriverActionChannel
+  → driver_action_listener routes to motordriver function
+  → motordriver writes SDO commands over EtherCAT
+  → Motor moves
+  → Poll goroutines detect position/completion
+  → BroadCastDriveStatusChannel → BroadCastUIChannel
+  → Socket.io emits position updates to browser
+
+
+RS-232 FLOW
+-----------
+  Serial device sends "A90" over /dev/ttyUSB0
+  → StartSerialListener() reads bytes
+  → Parse: normalize to "A90;"
+  → updateFILESFromRS232() patches /gm_codes/FILES
+  → executeFilesProgramOnce() runs the updated file
+  → executors.RunCodeFile() → motor moves
+  → If another RS-232 command arrives mid-execution
+    → file updated → re-executed after finish
+
+
+MOTOR DRIVER COMMUNICATION
+--------------------------
+  Driver Action sent to DriverActionChannel
+  → driver_action_listener.listenDriverAction() receives
+  → Routes to specific function (ManualJog, MoveToPosition, etc.)
+  → Sets up EtherCAT operation from a6minas.yml
+  → Iterates operation steps, calling SDODownload() for each
+  → EtherCAT gateway sends command to motor via CoE (CiA 402)
+  → Motor executes action
+  → Poll threads monitor position/status/alarms
+  → Broadcast updates to BroadCastDriveStatusChannel
+  → Socket.io listener emits to connected UI clients
+
+
+EXECUTION STATE PERSISTENCE (Resumable)
+-----------------------------------------
+  When command executes:
+  → saveLastLine(lineNumber) writes to
+    /mnt/app/jamun/settings/last_line.txt
+  → On stop: execContext.NextLineWhenStopped = currentLine
+  → On program start:
+    - readLastLine() checks if resumption needed
+    - If > 0: start from that line
+  → User resumes via UI → executeCommands(commands, savedLine)
+
+
+================================================================================
+                              EXECUTION MODES
+================================================================================
+
+1. CONTINUOUS MODE (Default)
+   - Program runs to completion without pausing
+   - Each command executes immediately after the previous
+
+2. SINGLE BLOCK MODE
+   - After each ConsiderInBlockExecution=1 command, waits for UI signal
+   - UI sends "next_block" event via Socket.io
+   - Executor unblocks and continues
+
+3. TRIAL MODE
+   - Dry-run verification before actual execution
+   - No motor commands are sent
+   - Validates all syntax and limits
+   - Ensures program can run before actually executing
+
+4. STEP MODE
+   - Manual step-wise position increments
+   - UI sends position via "step_mode" Socket.io event
+
+5. RS-232 BLOCKING MODE
+   - If RS-232 enabled (via REST API or at boot)
+   - executeCommands() calls waitForProgramFileUpdate() instead of
+     blocking on UI signal
+   - Waits for FILES file modification timestamp to change
+   - Reloads commands from updated file
+   - Continues execution with new commands
+
+
+================================================================================
+                              SUMMARY TABLE
+================================================================================
+
+  Package                 | Role
+  ------------------------|---------------------------------------------------
+  main                    | App bootstrap, service orchestration
+  datatypes               | Shared structs (Command, ExecutionContext, results)
+  channels                | Go channels as message buses between components
+  executors               | G/M code interpreter loop, plugin dispatch,
+                          | RS-232 blocking
+  settings                | Persistent config loading (motor settings,
+                          | RS-232 state, env)
+  motordriver             | EtherCAT hardware interface, motor control, polling
+  commands/*              | Plugin implementations for each G/M code
+  restapi                 | HTTP REST API for file management, settings,
+                          | RS-232 toggle
+  serialtest              | RS-232 serial listener, command parser,
+                          | file update engine
+  clientcommunication     | Socket.io real-time bridge to browser UI
+  configparser            | YAML config file loaders
+  ethercatdevicedatatypes | EtherCAT device/operation data models
+  logger                  | Structured logging with rolling files
+  webserver               | Static file server for the web frontend
+  licensechecker          | Hardware-based license validation
+  helper                  | Utility functions (crypto, file I/O, math,
+                          | serial number)
+  hotspot                 | Wi-Fi hotspot management
+  tunnel                  | ngrok reverse tunnel for remote access
+  systemupdate            | OTA update download and apply
+  constants               | Global constants (version, URLs, keys)
+
+
+================================================================================
+EOF

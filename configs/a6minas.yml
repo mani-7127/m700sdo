@@ -1,0 +1,524 @@
+# ****************************************************************************************************
+# EDITTING OF THIS FILE SHOULD BE DONE BY EXPERIENCED PERSONNEL ONLY
+# ANY CHANGE WITHOUT PROPER KNOWLEDGE OF ETHERCAT DEVICE ADDRESSING CAN CAUSE DAMAGE TO THE SYSTEM
+# ****************************************************************************************************
+# EtherCAT CoE Object Dictionary for Control Techniques Unidrive M700
+# Profile: CiA 402 (standard)
+# Vendor ID: 0x000000F9 (249 decimal) — Nidec Control Techniques
+# Product Code: 0x01010102 — Unidrive M700 Open Loop
+#
+# Key objects used:
+#   0x6040  Control Word        (RW, U16) — CiA 402 state machine
+#   0x6041  Status Word         (RO, U16) — drive state feedback
+#   0x6042  VL Target Velocity  (RW, I16) — signed RPM for VL mode jog
+#   0x6044  VL Velocity Actual  (RO, I16) — actual velocity readback
+#   0x6048  VL Acceleration     (RW, sub1=U32 rpm, sub2=U16 seconds)
+#   0x6049  VL Deceleration     (RW, sub1=U32 rpm, sub2=U16 seconds)
+#   0x6060  Modes of Operation  (RW, I8)  — 2=VL, 1=PP, 6=HM
+#   0x6064  Position Actual     (RO, I32) — encoder position
+#   0x603F  Error Code          (RO, U16) — fault code
+#   0x6007  Abort Connection    (RW, U16) — comms loss behaviour
+#
+# Control Word sequences (CiA 402 state machine):
+#   Shutdown       0x0006  — transition to "Ready to switch on"
+#   Switch On      0x0007  — transition to "Switched on"
+#   Enable Op      0x000F  — transition to "Operation enabled"  ← motor ready
+#   Disable Volt   0x0000  — immediate power remove
+#   Quick Stop     0x0002  — quick stop active
+#   Fault Reset    0x0080  — rising edge clears fault (must send 0x0000 first)
+#
+# Status Word "Operation Enabled" check:
+#   mask  = 0x006F
+#   value = 0x0027  (bits: ready=1 switched_on=1 op_enabled=1 volt_en=1)
+#
+# NOTE: Direction in VL mode is controlled by sign of 0x6042 value.
+#       Positive RPM = forward, negative RPM = reverse.
+#       reverse/nonreverse operations are no-ops for M700 (direction via sign).
+
+ethercat:
+    - operation:
+      name: configure
+      # Configure drive for VL (velocity) mode and set accel/decel ramps.
+      # Called once at startup by configureDriver().
+      steps:
+        - step:
+          name: "set VL mode"
+          address: 0x6060
+          subindex: 0x00
+          value: "2"
+          delay: 50000
+          isBinary: false
+          dataType: "I8"
+          action: "write"
+        - step:
+          name: "set accel delta speed"
+          address: 0x6048
+          subindex: 0x01
+          value: "1000"
+          delay: 0
+          isBinary: false
+          dataType: "U32"
+          action: "write"
+        - step:
+          name: "set accel delta time"
+          address: 0x6048
+          subindex: 0x02
+          value: "2"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "set decel delta speed"
+          address: 0x6049
+          subindex: 0x01
+          value: "1000"
+          delay: 0
+          isBinary: false
+          dataType: "U32"
+          action: "write"
+        - step:
+          name: "set decel delta time"
+          address: 0x6049
+          subindex: 0x02
+          value: "2"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: poweron
+      # Full CiA 402 power-on sequence: Shutdown → Switch On → Enable Operation.
+      # Used at application startup (PowerOn function).
+      steps:
+        - step:
+          name: "shutdown"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0006"
+          delay: 100000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "switch on"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0007"
+          delay: 100000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "enable operation"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x000F"
+          delay: 100000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: fastPowerOn
+      # Fast enable operation — used before every jog/move.
+      # Assumes drive is already in "Switched On" state from startup poweron.
+      steps:
+        - step:
+          name: "fast enable operation"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x000F"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: fastPowerOff
+      # Quick shutdown — zero velocity first then disable.
+      steps:
+        - step:
+          name: "zero velocity"
+          address: 0x6042
+          subindex: 0x00
+          value: "0"
+          delay: 50000
+          isBinary: false
+          dataType: "I16"
+          action: "write"
+        - step:
+          name: "shutdown"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0006"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: poweroff
+      # Full power off sequence.
+      steps:
+        - step:
+          name: "zero velocity"
+          address: 0x6042
+          subindex: 0x00
+          value: "0"
+          delay: 50000
+          isBinary: false
+          dataType: "I16"
+          action: "write"
+        - step:
+          name: "shutdown"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0006"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: manualjog
+      # VL mode jog. Target velocity written via jog_rpm_placeholder (signed RPM).
+      # Negative value = reverse direction.
+      # drive_rotation.go replaces jog_rpm_placeholder with actual signed RPM.
+      steps:
+        - step:
+          name: "set VL mode"
+          address: 0x6060
+          subindex: 0x00
+          value: "2"
+          delay: 0
+          isBinary: false
+          dataType: "I8"
+          action: "write"
+        - step:
+          name: "enable operation"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x000F"
+          delay: 50000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "target velocity"
+          address: 0x6042
+          subindex: 0x00
+          # value will be populated by the system. Do NOT change jog_rpm_placeholder.
+          value: "jog_rpm_placeholder"
+          delay: 0
+          isBinary: false
+          dataType: "I16"
+          action: "write"
+
+    - operation:
+      name: stopjog
+      # Stop jog: zero velocity, then shutdown.
+      steps:
+        - step:
+          name: "zero velocity"
+          address: 0x6042
+          subindex: 0x00
+          value: "0"
+          delay: 50000
+          isBinary: false
+          dataType: "I16"
+          action: "write"
+        - step:
+          name: "shutdown"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0006"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: pollstatus
+      # Polls actual position (encoder) — used by pollDrivePosition goroutine.
+      # 0x6064 Position Actual Value, I32, 4 bytes.
+      steps:
+        - step:
+          name: "poll position"
+          address: 0x6064
+          subindex: 0x00
+          value: "0xFFFFFFFF"
+          delay: 5000
+          isBinary: false
+          dataType: "I32"
+          action: "read"
+
+    - operation:
+      name: faultReset
+      # CiA 402 fault reset: send 0x0000 then 0x0080 (rising edge on bit 7).
+      # Then re-enter VL mode and enable operation.
+      steps:
+        - step:
+          name: "clear fault bit"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0000"
+          delay: 150000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "fault reset rising edge"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0080"
+          delay: 150000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "clear fault bit again"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0000"
+          delay: 100000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "shutdown"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0006"
+          delay: 100000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "set VL mode"
+          address: 0x6060
+          subindex: 0x00
+          value: "2"
+          delay: 0
+          isBinary: false
+          dataType: "I8"
+          action: "write"
+
+    - operation:
+      name: readinputsignal
+      # M700 does not use 0x60FD digital inputs in the same way as A6 Minas.
+      # Reading status word as a safe stub — real I/O will be wired separately.
+      steps:
+        - step:
+          name: "read status word"
+          address: 0x6041
+          subindex: 0x00
+          value: "0xFFFF"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: jog
+      # Used by hasTargetReached() — reads status word to check Operation Enabled.
+      # Bit pattern check: (statusWord & 0x006F) == 0x0027 means op enabled.
+      steps:
+        - step:
+          name: "read status word"
+          address: 0x6041
+          subindex: 0x00
+          value: "0xFFFF"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: moveToPosition
+      # PP (Profile Position) mode — target position in user units.
+      # move_to_pos_val placeholder replaced by drive_rotation.go with pulse count.
+      # Bit 4 (new setpoint) triggers the move after writing target.
+      steps:
+        - step:
+          name: "set PP mode"
+          address: 0x6060
+          subindex: 0x00
+          value: "1"
+          delay: 0
+          isBinary: false
+          dataType: "I8"
+          action: "write"
+        - step:
+          name: "enable operation"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x000F"
+          delay: 50000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "target position"
+          address: 0x607A
+          subindex: 0x00
+          value: "move_to_pos_val"
+          delay: 0
+          isBinary: false
+          dataType: "I32"
+          action: "write"
+        - step:
+          name: "new setpoint trigger"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x001F"
+          delay: 50000
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+        - step:
+          name: "clear new setpoint"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x000F"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: setRPM
+      # VL mode: set target velocity. rpm_val placeholder replaced by set_rpm.go.
+      steps:
+        - step:
+          name: "set target velocity"
+          address: 0x6042
+          subindex: 0x00
+          value: "rpm_val"
+          delay: 0
+          isBinary: false
+          dataType: "I16"
+          action: "write"
+
+    - operation:
+      name: readError
+      # Read error/fault code from drive.
+      steps:
+        - step:
+          name: "read error code"
+          address: 0x603F
+          subindex: 0x00
+          value: "0xFFFF"
+          delay: 100000
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: ecs
+      # ECS is a machine-level signal, not from M700 drive objects.
+      # STUB: reads status word bit 10 (VL mode = not "target reached").
+      # Replace address/bit with your actual ECS signal source when wired.
+      steps:
+        - step:
+          name: "read ecs stub"
+          address: 0x6041
+          subindex: 0x00
+          value: "0x0000"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: hard_reset
+      # STUB: same as ECS stub above until hardware I/O is wired.
+      steps:
+        - step:
+          name: "read hard reset stub"
+          address: 0x6041
+          subindex: 0x00
+          value: "0x0000"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: finsignal
+      # M700 has no dedicated digital output finish signal in this config.
+      # STUB: no-op steps. Replace with actual digital output object when wired.
+      steps:
+        - step:
+          name: "finsignal stub"
+          address: 0x6041
+          subindex: 0x00
+          value: "0x0000"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: finsignalend
+      # STUB: matches finsignal stub.
+      steps:
+        - step:
+          name: "finsignalend stub"
+          address: 0x6041
+          subindex: 0x00
+          value: "0x0000"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "read"
+
+    - operation:
+      name: break_on
+      # No hardware brake on M700 in this config. No-op.
+      steps: []
+
+    - operation:
+      name: break_off
+      # No hardware brake on M700 in this config. No-op.
+      steps: []
+
+    - operation:
+      name: emergency
+      # Emergency: zero velocity + quick stop (control word 0x0002).
+      steps:
+        - step:
+          name: "zero velocity"
+          address: 0x6042
+          subindex: 0x00
+          value: "0"
+          delay: 0
+          isBinary: false
+          dataType: "I16"
+          action: "write"
+        - step:
+          name: "quick stop"
+          address: 0x6040
+          subindex: 0x00
+          value: "0x0002"
+          delay: 0
+          isBinary: false
+          dataType: "U16"
+          action: "write"
+
+    - operation:
+      name: reverse
+      # Direction on M700 VL mode is set by sign of 0x6042 (negative = reverse).
+      # This is a no-op — direction is handled in drive_rotation.go by negating RPM.
+      steps: []
+
+    - operation:
+      name: nonreverse
+      # No-op — see reverse above.
+      steps: []
+
+    - operation:
+      name: resetMultiTurn
+      # M700 does not have A6 Minas multi-turn reset. No-op.
+      steps: []
